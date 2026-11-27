@@ -20,7 +20,7 @@ from linebot.v3.messaging import (
 )
 from linebot.v3.webhook import WebhookParser
 from linebot.v3.exceptions import InvalidSignatureError
-from linebot.v3.webhooks import MessageEvent, TextMessageContent
+from linebot.v3.webhooks import MessageEvent, TextMessageContent, ImageMessageContent
 
 # ========= 設定 =========
 
@@ -46,6 +46,32 @@ if not LINE_CHANNEL_SECRET or not LINE_CHANNEL_ACCESS_TOKEN:
 
 line_config = Configuration(access_token=LINE_CHANNEL_ACCESS_TOKEN)
 line_parser = WebhookParser(LINE_CHANNEL_SECRET)
+
+# ========= 共用部私物放置 受付モジュール =========
+# AI自動返信は初期状態で無効。有効化は環境変数 AI_REPLY_ENABLED=true のときだけ。
+AI_REPLY_ENABLED = os.getenv("AI_REPLY_ENABLED", "false").lower() == "true"
+INTAKE_ENABLED = os.getenv("INTAKE_ENABLED", "true").lower() == "true"
+
+_intake = None
+if INTAKE_ENABLED:
+    try:
+        from intake import IntakeProcessor, make_storage
+        from linebot.v3.messaging import MessagingApiBlob
+
+        _intake_storage = make_storage()
+
+        def _fetch_photo(report_no: str, message_id: str) -> str:
+            with ApiClient(line_config) as _c:
+                _blob = MessagingApiBlob(_c)
+                _content = _blob.get_message_content(message_id)
+            return _intake_storage.save_photo(report_no, message_id, bytes(_content))
+
+        _intake = IntakeProcessor(_intake_storage, _fetch_photo)
+        print("受付モジュール: 有効")
+    except Exception as _e:
+        print(f"⚠ 受付モジュールの初期化に失敗しました: {_e}")
+        _intake = None
+
 
 
 # ========= AI管理人 セッション管理（「管理人」から30分間有効） =========
@@ -571,6 +597,24 @@ async def line_webhook(request: Request):
         events = line_parser.parse(body, signature)
     except InvalidSignatureError:
         raise HTTPException(status_code=400, detail="Invalid signature")
+
+    # 共用部私物放置の受付（この処理では返信しない）
+    if _intake is not None:
+        for _ev in events:
+            if not isinstance(_ev, MessageEvent):
+                continue
+            _sid = get_source_id_for_session(_ev) or "__global__"
+            _ts = getattr(_ev, "timestamp", 0) or 0
+            _eid = getattr(_ev, "webhook_event_id", None)
+            if isinstance(_ev.message, TextMessageContent):
+                _intake.handle(_sid, "text", (_ev.message.text or "").strip(),
+                               _ev.message.id, _eid, _ts)
+            elif isinstance(_ev.message, ImageMessageContent):
+                _intake.handle(_sid, "image", None, _ev.message.id, _eid, _ts)
+
+    # AI管理人の自動返信は初期状態で無効（「管理人」と送られても返信しない）
+    if not AI_REPLY_ENABLED:
+        return "OK"
 
     # LINE 返信用クライアント
     with ApiClient(line_config) as api_client:
