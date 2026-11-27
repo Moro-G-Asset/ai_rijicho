@@ -574,6 +574,91 @@ async def health_check():
     return {"status": "ok", "articles": len(ARTICLES)}
 
 
+# ========= 接続試験用エンドポイント（検証専用・秘密ヘッダ必須） =========
+@app.post("/intake/selftest")
+async def intake_selftest(request: Request):
+    """Render→Google の接続試験。シート追記とJPEG保存を行い、結果を返す。
+    環境変数 SELFTEST_SECRET と一致する x-selftest-secret ヘッダが必須。"""
+    import json as _json
+    secret = os.getenv("SELFTEST_SECRET", "")
+    if not secret or request.headers.get("x-selftest-secret") != secret:
+        raise HTTPException(status_code=403, detail="forbidden")
+    from intake import SheetsStorage
+    st = SheetsStorage()
+    result = {}
+    # 認証主体の確認（トークン情報からメールアドレスを取得）
+    try:
+        import httpx as _httpx
+        tok = st._token()
+        r = _httpx.get("https://oauth2.googleapis.com/tokeninfo",
+                       params={"access_token": tok}, timeout=30)
+        info = r.json()
+        result["auth_email"] = info.get("email")
+        result["auth_scope"] = info.get("scope")
+    except Exception as e:
+        result["auth_error"] = str(e)[:300]
+    # シートへ1行追記
+    try:
+        st._append("reports", ["SELFTEST", _json.dumps(
+            {"selftest": True},
+            ensure_ascii=False)])
+        result["sheet_append"] = "ok"
+    except Exception as e:
+        result["sheet_append"] = f"error: {str(e)[:300]}"
+    # JPEG保存
+    try:
+        import base64 as _b64
+        _jpeg = _b64.b64decode("/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAYEBQYFBAYGBQYHBwYIChAKCgkJChQODwwQFxQYGBcUFhYaHSUfGhsjHBYWICwgIyYnKSopGR8tMC0oMCUoKSj/2wBDAQcHBwoIChMKChMoGhYaKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCj/wAARCAAwAEADASIAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwD3Wiiiu84QooooAKKKKACiiigAooooAKKKKACiiigAooooAKKKKACiiigAooooAKKKKAP/2Q==")
+        fid = st.save_photo("SELFTEST", "selftest", _jpeg)
+        result["photo_save"] = f"ok: {fid}"
+    except Exception as e:
+        result["photo_save"] = f"error: {str(e)[:300]}"
+    return result
+
+
+# ========= 検証用テストイベント注入（INTAKE_TEST_ENDPOINT=1 のときだけ有効） =========
+@app.post("/intake/test-event")
+async def intake_test_event(request: Request):
+    """LINEを経由せず、署名付きエンベロープで受付処理を検証するための注入点。
+    署名は INTAKE_FORWARD_SECRET（LINE用とは別の共有秘密）で検証する。"""
+    if os.getenv("INTAKE_TEST_ENDPOINT", "0") != "1":
+        raise HTTPException(status_code=404, detail="not found")
+    if _intake is None:
+        raise HTTPException(status_code=503, detail="intake not ready")
+    import hashlib as _hl, hmac as _hm, json as _js, time as _time
+    body = await request.json()
+    core = body.get("core", "")
+    ts = int(body.get("ts", 0))
+    event_id = body.get("event_id", "")
+    sig = body.get("sig", "")
+    secret = os.getenv("INTAKE_FORWARD_SECRET", "")
+    expected = _hm.new(secret.encode(), f"{ts}.{event_id}.{core}".encode(),
+                       _hl.sha256).hexdigest()
+    if not secret or not _hm.compare_digest(expected, sig):
+        raise HTTPException(status_code=403, detail="bad signature")
+    if abs(int(_time.time() * 1000) - ts) > 5 * 60 * 1000:
+        raise HTTPException(status_code=403, detail="stale")
+    ev = _js.loads(core)
+    kind = ev.get("kind")
+    text = ev.get("text")
+    if kind == "marker":
+        kind, text = "text", "共用部私物放置"
+    photo_bytes = None
+    if ev.get("photo_b64"):
+        import base64 as _b64
+        photo_bytes = _b64.b64decode(ev["photo_b64"])
+    storage = _intake.storage
+
+    def _test_fetch(report_no: str, message_id: str) -> str:
+        return storage.save_photo(report_no, message_id, photo_bytes)
+
+    from intake import IntakeProcessor
+    proc = IntakeProcessor(storage, _test_fetch)
+    outcome = proc.handle(ev["source_id"], kind, text, ev.get("message_id"),
+                          event_id, int(ev["timestamp_ms"]))
+    return {"outcome": outcome}
+
+
 # ========= LINE Webhook =========
 
 @app.post("/webhook")

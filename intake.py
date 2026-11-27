@@ -104,13 +104,19 @@ class SheetsStorage:
 
     def __init__(self):
         import httpx
-        from google.oauth2 import service_account
         from google.auth.transport.requests import Request as GoogleRequest
 
-        info = json.loads(os.environ["GOOGLE_SERVICE_ACCOUNT_JSON"])
         scopes = ["https://www.googleapis.com/auth/spreadsheets",
                   "https://www.googleapis.com/auth/drive"]
-        self._creds = service_account.Credentials.from_service_account_info(info, scopes=scopes)
+        if os.getenv("GOOGLE_SERVICE_ACCOUNT_JSON"):
+            from google.oauth2 import service_account
+            info = json.loads(os.environ["GOOGLE_SERVICE_ACCOUNT_JSON"])
+            self._creds = service_account.Credentials.from_service_account_info(info, scopes=scopes)
+        else:
+            # Render managed OIDC: GOOGLE_APPLICATION_CREDENTIALS が指す
+            # 外部アカウント設定ファイル（Workload Identity Federation）を使う
+            import google.auth
+            self._creds, _ = google.auth.default(scopes=scopes)
         self._req = GoogleRequest()
         self._http = httpx
         self.sheet_id = os.environ["INTAKE_SHEET_ID"]
@@ -290,8 +296,76 @@ class GwsStorage:
             os.unlink(path)
 
 
+# ========= 案B: Render → Apps Script 転送の署名エンベロープ =========
+# core（JSON文字列）に対し、ts と event_id を含めて HMAC-SHA256 で署名する。
+# LINE の署名とは別の共有秘密（INTAKE_FORWARD_SECRET）を使う。
+
+def sign_envelope(secret: str, core: str, ts_ms: int, event_id: str) -> str:
+    import hashlib, hmac
+    msg = f"{ts_ms}.{event_id}.{core}".encode("utf-8")
+    return hmac.new(secret.encode("utf-8"), msg, hashlib.sha256).hexdigest()
+
+
+def make_envelope(secret: str, core_obj: dict, event_id: str) -> dict:
+    import time
+    core = json.dumps(core_obj, ensure_ascii=False, separators=(",", ":"))
+    ts = int(time.time() * 1000)
+    return {"core": core, "ts": ts, "event_id": event_id,
+            "sig": sign_envelope(secret, core, ts, event_id)}
+
+
+class GasStorage:
+    """案B用ストレージ: Apps Script Web アプリへ署名付きで転送し、
+    保存実体（検証シート／写真フォルダ）は Apps Script 側が担う。
+
+    必要な環境変数:
+      INTAKE_GAS_URL         Apps Script Web アプリの URL
+      INTAKE_FORWARD_SECRET  転送用共有秘密（LINE用とは別）
+    """
+
+    def __init__(self):
+        import httpx
+        self._http = httpx.Client(trust_env=False, follow_redirects=True)
+        self.url = os.environ["INTAKE_GAS_URL"]
+        self.secret = os.environ["INTAKE_FORWARD_SECRET"]
+        self._lock = threading.Lock()
+        self._seq = 0
+
+    def _call(self, op: str, payload: dict) -> dict:
+        self._seq += 1
+        event_id = f"gas-{int(datetime.now(JST).timestamp()*1000)}-{self._seq}"
+        env = make_envelope(self.secret, {"op": op, "payload": payload}, event_id)
+        r = self._http.post(self.url, json=env, timeout=60)
+        r.raise_for_status()
+        data = r.json()
+        if not data.get("ok"):
+            raise RuntimeError(f"GAS error: {data.get('error')}")
+        return data.get("result")
+
+    def load_state(self) -> dict:
+        return self._call("load_state", {})
+
+    def save_state(self, state: dict) -> None:
+        self._call("save_state", {"state": state})
+
+    def transact(self, fn):
+        with self._lock:
+            state = self.load_state()
+            result = fn(state)
+            self.save_state(state)
+            return result
+
+    def save_photo(self, report_no: str, message_id: str, content: bytes) -> str:
+        import base64
+        return self._call("save_photo", {
+            "report_no": report_no, "message_id": message_id,
+            "photo_b64": base64.b64encode(content).decode("ascii")})
+
+
 def make_storage() -> object:
     kind = os.getenv("INTAKE_STORAGE", "sheets")
+    if kind == "gas":
+        return GasStorage()
     if kind == "gws":
         return GwsStorage()
     if kind == "local":
