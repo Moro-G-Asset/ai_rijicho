@@ -55,7 +55,7 @@ INTAKE_ENABLED = os.getenv("INTAKE_ENABLED", "true").lower() == "true"
 _intake = None
 if INTAKE_ENABLED:
     try:
-        from intake import IntakeProcessor, make_storage
+        from intake import IntakeProcessor, make_storage, MARKER_TEXT as _INTAKE_MARKER
         from linebot.v3.messaging import MessagingApiBlob
 
         _intake_storage = make_storage()
@@ -684,18 +684,45 @@ async def line_webhook(request: Request):
         raise HTTPException(status_code=400, detail="Invalid signature")
 
     # 共用部私物放置の受付（この処理では返信しない）
-    if _intake is not None:
-        for _ev in events:
+    # 追跡ログ: Webhook単位のイベント数と、イベントごとの区分
+    # （marker=受付開始の目印 / text=その他の本文 / photo=写真 / other=対象外）、
+    # 受付対象にしたか、結果、Apps Scriptへの保存成否だけを残す。
+    # 通報本文・写真・LINEの利用者IDはログに残さない。
+    _total = len(events)
+    print(f"[INTAKE] webhook events={_total}", flush=True)
+    if _intake is None:
+        print("[INTAKE] module=unavailable", flush=True)
+    else:
+        _TARGETED = ("session_opened", "session_reopened", "text_added", "photo_added")
+        for _i, _ev in enumerate(events, start=1):
             if not isinstance(_ev, MessageEvent):
+                print(f"[INTAKE] event {_i}/{_total} kind=other intake=no "
+                      f"outcome=skipped_non_message saved=na", flush=True)
                 continue
             _sid = get_source_id_for_session(_ev) or "__global__"
             _ts = getattr(_ev, "timestamp", 0) or 0
             _eid = getattr(_ev, "webhook_event_id", None)
             if isinstance(_ev.message, TextMessageContent):
-                _intake.handle(_sid, "text", (_ev.message.text or "").strip(),
-                               _ev.message.id, _eid, _ts)
+                _text = (_ev.message.text or "").strip()
+                _cat = "marker" if _text == _INTAKE_MARKER else "text"
+                _kind = "text"
             elif isinstance(_ev.message, ImageMessageContent):
-                _intake.handle(_sid, "image", None, _ev.message.id, _eid, _ts)
+                _text = None
+                _cat = "photo"
+                _kind = "image"
+            else:
+                print(f"[INTAKE] event {_i}/{_total} kind=other intake=no "
+                      f"outcome=skipped_message_type saved=na", flush=True)
+                continue
+            try:
+                _outcome = _intake.handle(_sid, _kind, _text,
+                                           _ev.message.id, _eid, _ts)
+                _taken = "yes" if _outcome in _TARGETED else "no"
+                print(f"[INTAKE] event {_i}/{_total} kind={_cat} intake={_taken} "
+                      f"outcome={_outcome} saved=yes", flush=True)
+            except Exception:
+                print(f"[INTAKE] event {_i}/{_total} kind={_cat} intake=unknown "
+                      f"outcome=error saved=no", flush=True)
 
     # AI管理人の自動返信は初期状態で無効（「管理人」と送られても返信しない）
     if not AI_REPLY_ENABLED:
